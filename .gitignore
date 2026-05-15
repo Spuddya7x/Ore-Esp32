@@ -1,0 +1,34 @@
+# Arduino IDE build artifacts
+build/
+*.elf
+*.hex
+*.bin
+*.eep
+*.map
+*.lst
+
+# Per-user IDE state
+.vscode/
+.idea/
+*.code-workspace
+sketch.json
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Per-user Claude Code settings
+.claude/
+
+# Editor swap / backup files
+*.swp
+*.swo
+*~
+*.bak
+
+# Python (preview_logo.py)
+__pycache__/
+*.pyc
+.venv/
+venv/
