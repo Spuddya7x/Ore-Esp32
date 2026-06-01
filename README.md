@@ -2,6 +2,8 @@
 
 A standalone ORE mining stats display for the **LilyGo T-Display-S3** (also sold as the *NerdMiner V2* hardware). Polls public APIs and surfaces miner stats, portfolio value, ORE price, and the current motherlode pool on a 1.9" ST7789 screen — no host PC required.
 
+> 🚀 **New here? Start with the [step-by-step setup guide → SETUP.md](SETUP.md#1-what-you-need)** — a zero-experience walkthrough for flashing the firmware (Arduino IDE, libraries, screen config, first boot).
+
 ![Miner stats screen](screenshots/01_stats@4x.png)
 
 ## Features
