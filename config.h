@@ -5,14 +5,29 @@
 // portal and persisted in NVS. To re-enter the portal, hold both buttons
 // for RESET_HOLD_MS to wipe stored data.
 
+// ---------- Wallets ----------
+// Maximum number of Solana wallets that can be tracked simultaneously. Per-wallet
+// state is tiny (~280 B), so this is bounded by polling time, not RAM. Wallets are
+// polled round-robin (one per tick) so the UI never freezes on a burst of fetches.
+#define MAX_WALLETS     20
+
 // ---------- Polling intervals (ms) ----------
-#define POLL_STATS_MS   30000UL     // miner stats every 30s
+#define POLL_STATS_MS   30000UL     // min interval between re-polls of the SAME wallet
 #define POLL_ROUND_MS   15000UL     // latest round every 15s
 #define POLL_PRICE_MS   300000UL    // ORE price every 5min
-#define POLL_HIGHLIGHTS_MS 600000UL  // motherlode/top-miner every 10min
+#define POLL_HIGHLIGHTS_MS 600000UL  // min interval between highlight re-polls of the SAME wallet
 #define POLL_TREASURY_MS   60000UL   // current motherlode pool every 60s
-#define HL_ML_ROUND_LIMIT  10        // motherlode lookback (kept small: ~25 rows/round payload)
-#define HL_TM_ROUND_LIMIT  300       // top-miner lookback (rarer per-user event)
+
+// Round-robin scheduler cadence: at most one wallet network op fires per tick, so a
+// single ~1s fetch is the worst-case UI hitch regardless of how many wallets exist.
+#define STATS_TICK_MS   3000UL       // advance the stats round-robin every 3s
+#define HL_TICK_MS      5000UL       // advance the highlights round-robin every 5s
+
+#define HL_ML_ROUND_LIMIT  10        // motherlode lookback (motherlode_only filters server-side)
+#define HL_TM_ROUND_LIMIT  30        // top-miner steady-state lookback (~40min @ 80s/round; covers
+                                     // the 10-min poll gap with margin since wins are remembered)
+#define HL_TM_SEED_LIMIT   300       // deeper one-time scan per wallet at boot (~6.7h) to seed an
+                                     // existing win before switching to the cheap incremental window
 
 #define ORE_ROUND_SECONDS  80        // round duration for "AGO" calculation
 

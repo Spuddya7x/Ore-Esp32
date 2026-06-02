@@ -47,16 +47,18 @@ MOCK_PORTFOLIO = {
 
 MOCK_TREASURY_ORE = 370.8           # current motherlode pool size, ORE
 
-MOCK_MOTHERLODE = {                 # user's last motherlode win
-    "round_id": 44985,
+MOCK_MOTHERLODE = {                 # last motherlode win (ORE summed across all
+    "round_id": 44985,              # tracked wallets that won that same round)
     "ore_earned": 12.45,
     "rounds_ago": 30,
+    "winners": 2,                   # how many wallets won it (>1 shows a badge)
 }
 
-MOCK_TOPMINER = {                   # user's last top-miner win (always 1 ORE)
+MOCK_TOPMINER = {                   # most-recent top-miner win across all wallets
     "round_id": 44960,
     "ore_earned": 1.00,
     "rounds_ago": 55,
+    "winners": 1,
 }
 
 MOCK_AP_SSID = "ORE-Display-AB12"
@@ -347,9 +349,9 @@ def render_stats():
     bar_w = card_w - 24 - text_width(win_pct, F(2))
     draw_progress_bar(d, bar_x, y1 + card_h - 9, bar_w, 4, s["win_rate"], COL_GREEN)
 
-    # ORE EARNED
+    # ORE HELD
     draw_card(d, x1, y2, card_w, card_h, COL_GOLD)
-    draw_text(d, "ORE EARNED", x1 + card_w // 2, y2 + 7, F(2), COL_TEXT_MUTED, "TC")
+    draw_text(d, "ORE HELD", x1 + card_w // 2, y2 + 7, F(2), COL_TEXT_MUTED, "TC")
     draw_text(d, ore_buf, x1 + card_w // 2, y2 + card_h // 2 + 12, F(4, bold=True), COL_GOLD, "MC")
     draw_ore_logo(d, x1 + 14, y2 + 11, 4, COL_TEXT, COL_TEXT)
 
@@ -397,17 +399,13 @@ def render_portfolio():
 
     # Big USD value
     if usd >= 1000:
-        whole = int(usd)
-        dec = round((usd - whole) * 100)
-        if dec >= 100:
-            whole += 1
-            dec -= 100
-        big = f"{whole // 1000:,},{whole % 1000:03d}.{dec:02d}" if whole >= 1000 else f"{whole}.{dec:02d}"
-        # The C++ does manual thousands separators with commas; mimic the formatting:
+        # Thousands and up: drop the pennies (mirrors firmware drawPortfolioScreen).
+        # Space (not comma) separator: font 6 has no comma glyph on-device.
+        whole = round(usd)
         if whole >= 1_000_000:
-            big = f"{whole // 1_000_000},{(whole // 1000) % 1000:03d},{whole % 1000:03d}.{dec:02d}"
+            big = f"{whole // 1_000_000} {(whole // 1000) % 1000:03d} {whole % 1000:03d}"
         else:
-            big = f"{whole // 1000},{whole % 1000:03d}.{dec:02d}"
+            big = f"{whole // 1000} {whole % 1000:03d}"
     else:
         big = f"{usd:.2f}"
 
@@ -568,6 +566,12 @@ def render_highlight(title, data, accent, active_idx):
 
     col_x = card_x + 80
     draw_text(d, "ORE EARNED", col_x, content_y + 10, F(2), COL_TEXT_MUTED, "TL")
+
+    # Multi-wallet motherlode: badge showing how many wallets won this round.
+    winners = data.get("winners", 1)
+    if winners > 1:
+        draw_text(d, f"x{winners} wallets", card_x + card_w - 12, content_y + 10,
+                  F(2), COL_GOLD, "TR")
 
     ore = data["ore_earned"]
     if   ore >= 100: amt = f"+{ore:.1f}"

@@ -72,8 +72,9 @@ struct PriceInfo {
 
 struct WinHighlight {
   long roundId = -1;
-  double oreEarned = 0.0;   // ORE
+  double oreEarned = 0.0;   // ORE (for aggregates: summed across winning wallets)
   long roundsAgo = -1;
+  int  winnerCount = 1;     // how many tracked wallets won this round (motherlode aggregate)
   bool searched = false;    // poll completed (even if not found)
   bool found = false;
 
@@ -84,9 +85,52 @@ struct WinHighlight {
   int matchedRows = 0;
   char parseErr[24] = "";
 };
+// Aggregated highlights shown on the MOTHERLODE / TOP MINER pages (derived from the
+// per-wallet highlights below).
 WinHighlight lastTopMiner;
 WinHighlight lastMotherlode;
 long currentRoundId = -1;
+
+// ---------- Per-wallet tracking ----------
+// One entry per monitored wallet. Stats feed the summed STATS/PORTFOLIO pages;
+// the per-wallet highlights feed the aggregated MOTHERLODE/TOP MINER pages. All of
+// these are polled round-robin (see the scheduler in loop()).
+struct WalletData {
+  String address;
+
+  // Raw stats (summed into the global `stats` aggregate).
+  long   roundsPlayed = 0;
+  long   roundsWon = 0;
+  double deployedLamports = 0.0;
+  double solEarnedLamports = 0.0;
+  double oreEarned = 0.0;        // ORE
+  bool   statsValid = false;
+  unsigned long statsPolledAt = 0;
+
+  // Latest known wins for this wallet. Stateful: kept between scans so a win is
+  // still displayed long after it scrolls out of the incremental lookback window.
+  WinHighlight motherlode;
+  WinHighlight topMiner;
+  bool          hlSeeded = false;   // first (deep) highlight scan done?
+  unsigned long hlPolledAt = 0;
+};
+WalletData wallets[MAX_WALLETS];
+int walletCount = 0;
+bool allWalletsLoaded = false;      // every wallet has been polled for stats at least once
+
+// Round-robin cursors + tick timers for the wallet scheduler.
+int statsIdx = 0;
+int hlIdx = 0;
+unsigned long lastStatsTick = 0;
+unsigned long lastHlTick = 0;
+unsigned long lastRoundPoll = 0;
+
+// All blocking network polling runs on a dedicated task pinned to the second
+// core, so loop() (buttons + drawing) never stalls waiting on HTTPS. The poll
+// task only ever raises gNeedsRedraw; loop() owns the TFT (which isn't
+// thread-safe) and does every actual draw.
+TaskHandle_t netTaskHandle = NULL;
+volatile bool gNeedsRedraw = false;
 
 // 24h baseline snapshot for ORE-earned delta. We snapshot when the app first
 // successfully polls stats; afterwards we shift the baseline forward as 24h
@@ -106,9 +150,7 @@ struct TreasuryInfo {
   bool valid = false;
 } treasury;
 
-unsigned long lastStatsPoll = 0;
 unsigned long lastPricePoll = 0;
-unsigned long lastHighlightsPoll = 0;
 unsigned long lastTreasuryPoll = 0;
 
 bool btnLeftPrev = HIGH;
@@ -122,7 +164,7 @@ int lastCountdownShown = -1;
 struct DeviceConfig {
   String ssid;
   String password;
-  String wallet;
+  String wallet;          // one or more addresses, newline-separated (parsed into wallets[])
   bool valid = false;
   uint8_t rotation = 1;   // TFT_eSPI rotation: 1 (USB-C right) or 3 (flipped)
 };
@@ -145,6 +187,15 @@ DNSServer portalDns;
 
 // ---------- Forward decls ----------
 static void updateOreBaseline();
+static void parseWallets(const String& joined);
+void pollWalletStats(int i);
+void pollWalletHighlights(int i);
+void pollCurrentRound();
+static void aggregateStats();
+static void aggregateHighlights();
+void netTask(void* pv);
+static void scanHighlight(WinHighlight& target, const String& wallet,
+                          const char* filterParam, int roundLimit, bool requireTopMiner);
 
 void redraw();
 void drawHeader(const char* title);
@@ -162,10 +213,11 @@ void loadConfig();
 void saveConfig(const String& ssid, const String& pw, const String& wallet);
 void saveRotation(uint8_t rot);
 void clearConfig();
+void clearWalletsKeepWifi();
 void runProvisioningPortal();
 void drawProvisioningScreen(const char* apSsid, IPAddress ip);
 void drawResetCountdown(int secs);
-void performFactoryReset();
+void performReset();
 
 // Top-button gesture actions
 void toggleDisplay();
@@ -208,19 +260,70 @@ void setup() {
   }
 
   delay(700);
-  forceRefreshAll();
+  redraw();   // show the current screen (with "loading" placeholders) immediately
+
+  // Spin up the network poller on the OTHER core (loop runs on core 1). It owns
+  // all blocking HTTPS work; loop() stays free for buttons + drawing. 16 KB stack
+  // covers the TLS handshake + JSON parsing comfortably.
+  xTaskCreatePinnedToCore(netTask, "net", 16384, NULL, 1, &netTaskHandle, 0);
 }
 
 void loop() {
   handleButtons();
 
-  unsigned long now = millis();
-  if (now - lastStatsPoll >= POLL_STATS_MS)           { lastStatsPoll = now; pollMinerStats(); }
-  if (now - lastPricePoll >= POLL_PRICE_MS)           { lastPricePoll = now; pollPrices(); }
-  if (now - lastTreasuryPoll >= POLL_TREASURY_MS)     { lastTreasuryPoll = now; pollTreasury(); }
-  if (now - lastHighlightsPoll >= POLL_HIGHLIGHTS_MS) { lastHighlightsPoll = now; pollHighlights(); }
+  // The net task never touches the TFT; it just flags when data changed. All
+  // drawing happens here so the SPI bus / TFT_eSPI is only used from one core.
+  if (gNeedsRedraw) {
+    gNeedsRedraw = false;
+    redraw();
+  }
 
-  delay(20);
+  delay(10);
+}
+
+// ---------- Network poller (runs on core 0) ----------
+void netTask(void* pv) {
+  forceRefreshAll();   // initial burst: prices, treasury, round, first wallet
+
+  for (;;) {
+    unsigned long now = millis();
+
+    // ---- Global (wallet-independent) polls ----
+    if (now - lastPricePoll    >= POLL_PRICE_MS)    { lastPricePoll = now;    pollPrices(); }
+    if (now - lastTreasuryPoll >= POLL_TREASURY_MS) { lastTreasuryPoll = now; pollTreasury(); }
+    if (now - lastRoundPoll    >= POLL_ROUND_MS)    { lastRoundPoll = now;    pollCurrentRound(); }
+
+    // ---- Per-wallet round-robin ----
+    // One wallet stats fetch per tick. Each wallet is re-polled no more often than
+    // POLL_STATS_MS; with many wallets the effective cadence stretches gracefully
+    // (e.g. 20 wallets -> ~60s/wallet). Blocking here no longer affects the UI.
+    if (walletCount > 0 && now - lastStatsTick >= STATS_TICK_MS) {
+      lastStatsTick = now;
+      for (int n = 0; n < walletCount; n++) {
+        int i = (statsIdx + n) % walletCount;
+        if (wallets[i].statsPolledAt == 0 || now - wallets[i].statsPolledAt >= POLL_STATS_MS) {
+          pollWalletStats(i);
+          statsIdx = (i + 1) % walletCount;
+          break;
+        }
+      }
+    }
+
+    // Same round-robin, but for the (rarer, heavier) highlight scans.
+    if (walletCount > 0 && now - lastHlTick >= HL_TICK_MS) {
+      lastHlTick = now;
+      for (int n = 0; n < walletCount; n++) {
+        int i = (hlIdx + n) % walletCount;
+        if (wallets[i].hlPolledAt == 0 || now - wallets[i].hlPolledAt >= POLL_HIGHLIGHTS_MS) {
+          pollWalletHighlights(i);
+          hlIdx = (i + 1) % walletCount;
+          break;
+        }
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(50));   // yield to the scheduler / WiFi stack
+  }
 }
 
 // ---------- Buttons ----------
@@ -243,13 +346,15 @@ void handleButtons() {
     return;
   }
 
-  // Both buttons held → run factory-reset countdown (preempts everything).
+  // Both buttons held → run reset countdown (preempts everything). This clears
+  // the wallet list but KEEPS Wi-Fi, dropping back into setup with credentials
+  // pre-filled. A full Wi-Fi wipe is done from the setup page itself.
   if (l == LOW && r == LOW) {
     if (bothHeldSinceMs == 0) bothHeldSinceMs = now;
     unsigned long elapsed = now - bothHeldSinceMs;
 
     if (elapsed >= RESET_HOLD_MS) {
-      performFactoryReset();   // does not return
+      performReset();   // does not return
       return;
     }
     if (elapsed >= 200) {
@@ -348,10 +453,13 @@ void rotateDisplay() {
 }
 
 void forceRefreshAll() {
-  pollMinerStats();
   pollPrices();
   pollTreasury();
-  pollHighlights();
+  pollCurrentRound();
+  // Seed the first wallet immediately so a screen has data within ~1s; the
+  // round-robin scheduler in netTask() fills in the remaining wallets over the
+  // first sweep (and progressively populates the summed aggregates).
+  if (walletCount > 0) pollWalletStats(0);
 }
 
 // ---------- HTTPS GET ----------
@@ -362,7 +470,8 @@ bool httpsGet(const String& url, String& out) {
   client.setInsecure();
 
   HTTPClient http;
-  http.setTimeout(15000);
+  http.setConnectTimeout(8000);
+  http.setTimeout(8000);
   http.setUserAgent("esp32-ore-display/1.0");
   if (!http.begin(client, url)) return false;
 
@@ -378,42 +487,103 @@ bool httpsGet(const String& url, String& out) {
 }
 
 // ---------- Polls ----------
-void pollMinerStats() {
+// Poll one wallet's stats and fold them into the aggregate. Uses two endpoints
+// because the figures we want live in different places:
+//   /miner/{wallet}                -> rewards_ore + refined_ore (held ORE), lifetime SOL
+//   /history/miner/{wallet}/stats  -> rounds_played / rounds_won
+// "Held ORE" = current balance in the miner account (rewards not yet refined +
+// refined), which is what the ore-stats site shows. NOT lifetime_rewards_ore /
+// total_ore_earned — those count ORE the miner may have since sold/withdrawn.
+void pollWalletStats(int i) {
+  if (i < 0 || i >= walletCount) return;
+  WalletData& w = wallets[i];
+  w.statsPolledAt = millis();   // stamp first so a failed fetch still rotates the queue
+
+  bool ok = false;
   String body;
-  String url = String("https://api.ore-stats.com/history/miner/") + cfg.wallet + "/stats";
-  if (!httpsGet(url, body)) return;
 
-  JsonDocument doc;
-  if (deserializeJson(doc, body)) return;
+  // 1) Held ORE + lifetime SOL money figures.
+  String url = String("https://api.ore-stats.com/miner/") + w.address;
+  if (httpsGet(url, body)) {
+    JsonDocument doc;
+    if (!deserializeJson(doc, body)) {
+      JsonObject obj = doc.as<JsonObject>();
+      if (!obj.isNull() && !obj["rewards_ore"].isNull()) {
+        double rewardsOre = obj["rewards_ore"].as<double>();   // unrefined rewards
+        double refinedOre = obj["refined_ore"].as<double>();   // refined balance
+        w.oreEarned         = (rewardsOre + refinedOre) / 1e11;          // ORE held (11 decimals)
+        w.deployedLamports  = obj["lifetime_deployed"].as<double>();     // lamports
+        w.solEarnedLamports = obj["lifetime_rewards_sol"].as<double>();  // lamports
+        ok = true;
+      }
+    }
+  }
 
-  JsonObject obj = doc.is<JsonArray>() ? doc[0].as<JsonObject>() : doc.as<JsonObject>();
-  if (obj.isNull()) return;
+  // 2) Round counts (not present in /miner).
+  url = String("https://api.ore-stats.com/history/miner/") + w.address + "/stats";
+  if (httpsGet(url, body)) {
+    JsonDocument doc;
+    if (!deserializeJson(doc, body)) {
+      JsonObject obj = doc.is<JsonArray>() ? doc[0].as<JsonObject>() : doc.as<JsonObject>();
+      if (!obj.isNull()) {
+        w.roundsPlayed = obj["rounds_played"].as<long>();
+        w.roundsWon    = obj["rounds_won"].as<long>();
+        ok = true;
+      }
+    }
+  }
 
-  stats.roundsPlayed = obj["rounds_played"].as<long>();
-  stats.roundsWon = obj["rounds_won"].as<long>();
-  stats.winRate = obj["win_rate"].as<float>();
-  stats.totalDeployedLamports = obj["total_deployed"].as<double>();
-  stats.totalSolEarnedLamports = obj["total_sol_earned"].as<double>();
-  stats.totalOreEarnedBase = obj["total_ore_earned"].as<double>();
-  stats.totalOreEarned = stats.totalOreEarnedBase / 1e11;
+  if (!ok) return;            // both fetches failed — keep prior values, retry next sweep
+  w.statsValid = true;
 
-  // Net cost basis (matches minemore's costPerOre formula).
-  // costPerOre = max(0, total_deployed - total_sol_earned) / total_ore_earned
-  if (stats.totalOreEarned > 0) {
-    double netSolCostLamports = stats.totalDeployedLamports - stats.totalSolEarnedLamports;
+  aggregateStats();
+  gNeedsRedraw = true;
+}
+
+// Sum every valid wallet into the global `stats` aggregate that the STATS and
+// PORTFOLIO screens read. Win rate and net-cost basis are recomputed from the
+// sums (matches minemore's costPerOre formula on the combined totals).
+static void aggregateStats() {
+  long played = 0, won = 0;
+  double dep = 0, sol = 0, ore = 0;
+  int validCount = 0;
+
+  for (int i = 0; i < walletCount; i++) {
+    if (!wallets[i].statsValid) continue;
+    played += wallets[i].roundsPlayed;
+    won    += wallets[i].roundsWon;
+    dep    += wallets[i].deployedLamports;
+    sol    += wallets[i].solEarnedLamports;
+    ore    += wallets[i].oreEarned;
+    validCount++;
+  }
+
+  if (validCount == 0) { stats.valid = false; return; }
+
+  stats.roundsPlayed           = played;
+  stats.roundsWon              = won;
+  stats.totalDeployedLamports  = dep;
+  stats.totalSolEarnedLamports = sol;
+  stats.totalOreEarned         = ore;
+  stats.totalOreEarnedBase     = ore * 1e11;
+  stats.winRate = played > 0 ? (float)((double)won / (double)played * 100.0) : 0.0f;
+
+  if (ore > 0) {
+    double netSolCostLamports = dep - sol;
     if (netSolCostLamports < 0) netSolCostLamports = 0;   // profitable -> ORE is "free"
-    stats.costPerOreSol = (netSolCostLamports / 1e9) / stats.totalOreEarned;
+    stats.costPerOreSol = (netSolCostLamports / 1e9) / ore;
   } else {
     stats.costPerOreSol = 0;
   }
   stats.valid = true;
 
-  // API returns win_rate as fraction (0..1) sometimes; normalize to percent.
-  if (stats.winRate > 0 && stats.winRate <= 1.0f) stats.winRate *= 100.0f;
-
-  updateOreBaseline();
-
-  redraw();
+  // Only seed/advance the 24h ORE baseline once every wallet has reported at
+  // least once — otherwise the aggregate jumps as wallets load during the first
+  // sweep and would poison the baseline with a fake delta.
+  if (validCount == walletCount) {
+    allWalletsLoaded = true;
+    updateOreBaseline();
+  }
 }
 
 // Maintain a sliding 24h baseline of totalOreEarned. Initialized on first poll;
@@ -472,18 +642,19 @@ void pollPrices() {
 
   if (anyOk) {
     price.valid = (price.oreUsd > 0);
-    redraw();
+    gNeedsRedraw = true;
   }
 }
 
-// Pull most-recent matching deployment via the API's direct filter.
-// API returns multiple squares per round; `winner_only=true` does NOT filter rows,
-// it only selects rounds where the miner won — so client-side filter on is_winner.
-// Uses stream parsing + ArduinoJson filter so large round_limit stays cheap on memory.
-static void fetchHighlight(WinHighlight& target, const char* filterParam,
-                           int roundLimit, bool requireTopMiner) {
+// Scan a wallet's recent winning deployments for the most-recent matching win.
+// STATEFUL: we never clear an existing `target` win — we only overwrite it when a
+// strictly newer round turns up. That's what lets the lookback window be small: it
+// only has to span the gap since the last scan, not all the way back to the last
+// win. `winner_only=true` does NOT filter rows server-side (it just selects rounds
+// where the miner won), so we filter on is_winner / is_top_miner client-side.
+static void scanHighlight(WinHighlight& target, const String& wallet,
+                          const char* filterParam, int roundLimit, bool requireTopMiner) {
   target.searched = true;
-  target.found = false;
   target.httpCode = 0;
   target.parseOk = false;
   target.totalRows = 0;
@@ -495,12 +666,13 @@ static void fetchHighlight(WinHighlight& target, const char* filterParam,
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
-  http.setTimeout(20000);
+  http.setConnectTimeout(8000);
+  http.setTimeout(8000);
   http.setUserAgent("esp32-ore-display/1.0");
   http.useHTTP10(true);                          // avoid chunked transfer encoding
   http.addHeader("Accept-Encoding", "identity"); // disable gzip
 
-  String url = String("https://api.ore-stats.com/history/miner/") + cfg.wallet +
+  String url = String("https://api.ore-stats.com/history/miner/") + wallet +
                "/deployments?winner_only=true&" + filterParam +
                "&round_limit=" + String(roundLimit);
 
@@ -543,32 +715,100 @@ static void fetchHighlight(WinHighlight& target, const char* filterParam,
       maxOre = dep["ore_earned"].as<double>() / 1e11;
     }
   }
-  if (maxRid < 0) return;
 
-  target.roundId = maxRid;
-  target.oreEarned = maxOre;
-  target.roundsAgo = currentRoundId > 0 ? (currentRoundId - maxRid) : -1;
-  target.found = true;
+  // Commit only if this beats what we already hold; otherwise keep the prior win.
+  if (maxRid > target.roundId) {
+    target.roundId = maxRid;
+    target.oreEarned = maxOre;
+    target.found = true;
+  }
+  // Refresh "ago" even when nothing new turned up, since currentRoundId advances.
+  if (target.found) {
+    target.roundsAgo = currentRoundId > 0 ? (currentRoundId - target.roundId) : -1;
+  }
 }
 
-void pollHighlights() {
-  // Current round id (for "ago" calc)
+// Latest global round id (for the "AGO" calc). Polled on its own cadence.
+void pollCurrentRound() {
   String body;
-  if (httpsGet("https://api.ore-stats.com/history/rounds?order=desc&limit=1", body)) {
-    JsonDocument doc;
-    if (!deserializeJson(doc, body)) {
-      JsonArray arr = doc["data"].is<JsonArray>() ? doc["data"].as<JsonArray>()
-                                                  : doc.as<JsonArray>();
-      if (arr.size() > 0) {
-        currentRoundId = arr[0]["round_id"] | currentRoundId;
-      }
+  if (!httpsGet("https://api.ore-stats.com/history/rounds?order=desc&limit=1", body)) return;
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return;
+  JsonArray arr = doc["data"].is<JsonArray>() ? doc["data"].as<JsonArray>()
+                                              : doc.as<JsonArray>();
+  if (arr.size() > 0) {
+    currentRoundId = arr[0]["round_id"] | currentRoundId;
+  }
+}
+
+// Poll one wallet's motherlode + top-miner highlights, then re-aggregate.
+void pollWalletHighlights(int i) {
+  if (i < 0 || i >= walletCount) return;
+  WalletData& w = wallets[i];
+  w.hlPolledAt = millis();
+
+  // First scan per wallet uses the deep seed window to surface an existing win;
+  // afterwards the cheap incremental window is enough since we remember wins.
+  int tmLimit = w.hlSeeded ? HL_TM_ROUND_LIMIT : HL_TM_SEED_LIMIT;
+  scanHighlight(w.motherlode, w.address, "motherlode_only=true", HL_ML_ROUND_LIMIT, false);
+  scanHighlight(w.topMiner,   w.address, "base_ore_only=true",   tmLimit,           true);
+  w.hlSeeded = true;
+
+  aggregateHighlights();
+  gNeedsRedraw = true;
+}
+
+// Derive the MOTHERLODE / TOP MINER pages from the per-wallet highlights.
+//   TOP MINER  -> the single most-recent top-miner win across all wallets.
+//   MOTHERLODE -> the latest motherlode round any wallet won, with ORE summed
+//                 across every wallet that won that same round (winnerCount).
+static void aggregateHighlights() {
+  // ---- Top miner: latest single win across wallets ----
+  WinHighlight tm;                 // defaults: found=false, roundId=-1
+  bool tmSearched = false;
+  for (int i = 0; i < walletCount; i++) {
+    if (wallets[i].topMiner.searched) tmSearched = true;
+    if (wallets[i].topMiner.found && wallets[i].topMiner.roundId > tm.roundId) {
+      tm.roundId   = wallets[i].topMiner.roundId;
+      tm.oreEarned = wallets[i].topMiner.oreEarned;
+      tm.found = true;
     }
   }
+  tm.searched = tmSearched;
+  tm.winnerCount = 1;
+  if (tm.found) tm.roundsAgo = currentRoundId > 0 ? (currentRoundId - tm.roundId) : -1;
+  else { tm.httpCode = 200; tm.parseOk = true; }
+  lastTopMiner = tm;
 
-  fetchHighlight(lastMotherlode, "motherlode_only=true", HL_ML_ROUND_LIMIT, false);
-  fetchHighlight(lastTopMiner,   "base_ore_only=true",   HL_TM_ROUND_LIMIT, true);
-
-  redraw();
+  // ---- Motherlode: latest round, ORE summed across all wallets that won it ----
+  long bestMl = -1;
+  bool mlSearched = false;
+  for (int i = 0; i < walletCount; i++) {
+    if (wallets[i].motherlode.searched) mlSearched = true;
+    if (wallets[i].motherlode.found && wallets[i].motherlode.roundId > bestMl) {
+      bestMl = wallets[i].motherlode.roundId;
+    }
+  }
+  WinHighlight ml;
+  ml.searched = mlSearched;
+  if (bestMl >= 0) {
+    double sumOre = 0;
+    int winners = 0;
+    for (int i = 0; i < walletCount; i++) {
+      if (wallets[i].motherlode.found && wallets[i].motherlode.roundId == bestMl) {
+        sumOre += wallets[i].motherlode.oreEarned;
+        winners++;
+      }
+    }
+    ml.roundId = bestMl;
+    ml.oreEarned = sumOre;
+    ml.winnerCount = winners;
+    ml.roundsAgo = currentRoundId > 0 ? (currentRoundId - bestMl) : -1;
+    ml.found = true;
+  } else {
+    ml.httpCode = 200; ml.parseOk = true;
+  }
+  lastMotherlode = ml;
 }
 
 // Current motherlode pool size (the prize that accumulates until someone wins).
@@ -584,7 +824,7 @@ void pollTreasury() {
   treasury.motherlodeOre = ml / 1e11;
   treasury.valid = true;
 
-  redraw();
+  gNeedsRedraw = true;
 }
 
 static String formatTimeAgo(long roundsAgo) {
@@ -880,11 +1120,11 @@ void drawStatsScreen() {
                   cardW - 24 - tft.textWidth(winPct, 2),
                   4, stats.winRate, COL_GREEN);
 
-  // --- ORE earned ---
+  // --- ORE held ---
   drawCard(x1, y2, cardW, cardH, COL_GOLD);
   tft.setTextDatum(TC_DATUM);
   tft.setTextColor(COL_TEXT_MUTED, COL_PANEL);
-  tft.drawString("ORE EARNED", x1 + cardW / 2, y2 + 7, 2);
+  tft.drawString("ORE HELD", x1 + cardW / 2, y2 + 7, 2);
   tft.setTextDatum(MC_DATUM);
   tft.setTextColor(COL_GOLD, COL_PANEL);
   tft.drawString(oreBuf, x1 + cardW / 2, y2 + cardH / 2 + 12, 4);
@@ -966,14 +1206,17 @@ void drawPortfolioScreen() {
   // Use font 4 for "$", font 6 for the numeric portion. Format with a thousands
   // separator so larger portfolios still read cleanly on the small display.
   if (usdValue >= 1000.0) {
-    long whole = (long)usdValue;
-    int dec = (int)((usdValue - whole) * 100.0 + 0.5);
-    if (dec >= 100) { whole += 1; dec -= 100; }
+    // Thousands and up: drop the pennies — round to the nearest dollar. A
+    // five-figure portfolio doesn't care about cents and it keeps the big
+    // font-6 value narrow enough to stay on screen.
+    long whole = (long)(usdValue + 0.5);
+    // Space (not comma) as the thousands separator: font 6 has no comma glyph,
+    // but it does render a space, so "1 234 567" shows correctly on-device.
     if (whole >= 1000000) {
-      snprintf(buf, sizeof(buf), "%ld,%03ld,%03ld.%02d",
-               whole / 1000000, (whole / 1000) % 1000, whole % 1000, dec);
+      snprintf(buf, sizeof(buf), "%ld %03ld %03ld",
+               whole / 1000000, (whole / 1000) % 1000, whole % 1000);
     } else {
-      snprintf(buf, sizeof(buf), "%ld,%03ld.%02d", whole / 1000, whole % 1000, dec);
+      snprintf(buf, sizeof(buf), "%ld %03ld", whole / 1000, whole % 1000);
     }
   } else {
     snprintf(buf, sizeof(buf), "%.2f", usdValue);
@@ -1232,6 +1475,16 @@ void drawHighlightScreen(const char* title, const WinHighlight& h, uint16_t acce
   // Right column content
   int colX = cardX + 80;
 
+  // Multi-wallet win (motherlode aggregate): note how many tracked wallets won
+  // this same round, since the ORE shown is summed across them.
+  if (h.winnerCount > 1) {
+    char wbuf[20];
+    snprintf(wbuf, sizeof(wbuf), "x%d wallets", h.winnerCount);
+    tft.setTextDatum(TR_DATUM);
+    tft.setTextColor(COL_GOLD, COL_PANEL);
+    tft.drawString(wbuf, cardX + cardW - 12, contentY + 10, 2);
+  }
+
   // Heading "ORE EARNED"
   tft.setTextDatum(TL_DATUM);
   tft.setTextColor(COL_TEXT_MUTED, COL_PANEL);
@@ -1273,6 +1526,26 @@ void drawHighlightScreen(const char* title, const WinHighlight& h, uint16_t acce
 
 static const char* PREFS_NS = "ore-display";
 
+// Split the stored newline-separated address blob into wallets[]. A legacy
+// single-address value (no newline) parses to one wallet, so old configs still
+// work without a re-provision.
+static void parseWallets(const String& joined) {
+  walletCount = 0;
+  int start = 0;
+  int len = joined.length();
+  while (start <= len && walletCount < MAX_WALLETS) {
+    int nl = joined.indexOf('\n', start);
+    if (nl < 0) nl = len;
+    String line = joined.substring(start, nl);
+    line.trim();
+    if (line.length() >= 32) {   // Solana base58 addresses are 32-44 chars
+      wallets[walletCount].address = line;
+      walletCount++;
+    }
+    start = nl + 1;
+  }
+}
+
 void loadConfig() {
   prefs.begin(PREFS_NS, true);
   cfg.ssid     = prefs.getString("ssid", "");
@@ -1280,7 +1553,8 @@ void loadConfig() {
   cfg.wallet   = prefs.getString("wallet", "");
   cfg.rotation = prefs.getUChar("rotation", 1);
   prefs.end();
-  cfg.valid = cfg.ssid.length() > 0 && cfg.wallet.length() > 0;
+  parseWallets(cfg.wallet);
+  cfg.valid = cfg.ssid.length() > 0 && walletCount > 0;
   if (cfg.rotation != 1 && cfg.rotation != 3) cfg.rotation = 1;
 }
 
@@ -1298,23 +1572,34 @@ void saveRotation(uint8_t rot) {
   prefs.end();
 }
 
+// Full wipe — removes Wi-Fi, wallets and rotation. Used by the portal's
+// "Clear saved Wi-Fi" button to start completely fresh.
 void clearConfig() {
   prefs.begin(PREFS_NS, false);
   prefs.clear();
   prefs.end();
 }
 
-void performFactoryReset() {
-  clearConfig();
+// Soft reset — drop only the wallet list, keep Wi-Fi credentials (and rotation).
+// On reboot the device has no wallets, so it re-enters the setup portal, but the
+// saved SSID/password are pre-filled so you don't have to retype them.
+void clearWalletsKeepWifi() {
+  prefs.begin(PREFS_NS, false);
+  prefs.remove("wallet");
+  prefs.end();
+}
+
+void performReset() {
+  clearWalletsKeepWifi();
   tft.fillScreen(COL_BG);
   int cx = tft.width() / 2;
   int cy = tft.height() / 2;
   drawOreLogo(cx, cy - 22, 22, COL_RED, COL_RED);
   tft.setTextDatum(MC_DATUM);
   tft.setTextColor(COL_RED, COL_BG);
-  tft.drawString("RESET COMPLETE", cx, cy + 18, 4);
+  tft.drawString("RESET", cx, cy + 18, 4);
   tft.setTextColor(COL_TEXT_DIM, COL_BG);
-  tft.drawString("Restarting...", cx, cy + 46, 2);
+  tft.drawString("Wi-Fi kept - re-opening setup", cx, cy + 46, 2);
   delay(1200);
   ESP.restart();
 }
@@ -1323,7 +1608,7 @@ void performFactoryReset() {
 // ---------- Captive portal (AP-mode provisioning) -----------
 // ============================================================
 
-static const char PORTAL_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
+static const char PORTAL_HEAD[] PROGMEM = R"HTML(<!DOCTYPE html>
 <html><head>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ORE Display Setup</title>
@@ -1334,28 +1619,20 @@ static const char PORTAL_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
   p.sub { color: #888; margin: 0 0 20px 0; font-size: 13px; }
   form { max-width: 420px; }
   label { display: block; margin-top: 14px; color: #aaa; font-size: 13px; }
-  input { width: 100%; padding: 10px; background: #1a2030; border: 1px solid #2a3245;
-          color: #fff; border-radius: 6px; font-size: 16px; box-sizing: border-box; }
-  input:focus { outline: none; border-color: #ffce5e; }
+  input, textarea { width: 100%; padding: 10px; background: #1a2030; border: 1px solid #2a3245;
+          color: #fff; border-radius: 6px; font-size: 16px; box-sizing: border-box;
+          font-family: inherit; resize: vertical; }
+  input:focus, textarea:focus { outline: none; border-color: #ffce5e; }
   small { color: #777; font-size: 12px; }
   button { margin-top: 22px; width: 100%; padding: 13px; background: #ffce5e;
            color: #000; border: 0; border-radius: 6px; font-size: 16px; font-weight: 600;
            cursor: pointer; }
   button:active { background: #f0b840; }
+  button.danger { margin-top: 10px; background: #1a2030; color: #ff7a7a; border: 1px solid #3a2530; }
+  button.danger:active { background: #2a1a20; }
 </style></head><body>
 <h1>ORE Display Setup</h1>
-<p class="sub">Enter your WiFi and the Solana wallet to track.</p>
-<form action="/save" method="POST">
-  <label>WiFi Network (SSID)</label>
-  <input name="ssid" required autocomplete="off">
-  <label>WiFi Password</label>
-  <input name="password" type="password" autocomplete="off">
-  <label>Solana Wallet Address</label>
-  <input name="wallet" required autocomplete="off" minlength="32" maxlength="44">
-  <small>Used for kriptikz miner-stats lookup.</small>
-  <button type="submit">Save &amp; Connect</button>
-</form>
-</body></html>)HTML";
+)HTML";
 
 static const char SAVED_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
 <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1365,24 +1642,194 @@ padding:24px}h2{color:#5eff8a}</style></head><body>
 <h2>Saved</h2><p>Device is restarting and connecting to your WiFi...</p>
 </body></html>)HTML";
 
+// Client-side wallet validation: same base58 32-byte check as the firmware, run
+// on submit so the user gets instant feedback (and keeps their typed input)
+// instead of a server error page. The firmware re-validates regardless. On a
+// browser too old for BigInt this script just no-ops and the server catches it.
+static const char PORTAL_SCRIPT[] PROGMEM = R"HTML(<script>
+(function(){
+  var B58="123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  function valid(a){
+    if(a.length<32||a.length>44) return false;
+    var n=0n;
+    for(var i=0;i<a.length;i++){var k=B58.indexOf(a[i]); if(k<0) return false; n=n*58n+BigInt(k);}
+    var hex=n.toString(16); if(hex.length%2) hex="0"+hex;
+    var bytes=(n===0n)?0:hex.length/2;
+    var z=0; for(var j=0;j<a.length;j++){if(a[j]==="1")z++;else break;}
+    return (z+bytes)===32;
+  }
+  var form=document.querySelector('form[action="/save"]');
+  var ta=document.querySelector('textarea[name=wallets]');
+  var err=document.getElementById("werr");
+  if(!form||!ta||!err) return;
+  function show(m){err.textContent=m; err.style.display="block"; ta.style.borderColor="#ff7a7a";}
+  form.addEventListener("submit",function(e){
+    var lines=ta.value.split("\n"), bad=[], count=0;
+    for(var i=0;i<lines.length;i++){
+      var L=lines[i].trim(); if(!L) continue; count++;
+      if(!valid(L)) bad.push(i+1);
+    }
+    if(count===0){e.preventDefault();show("Enter at least one wallet address.");return;}
+    if(bad.length){e.preventDefault();show("Not a valid Solana address on line"+(bad.length>1?"s ":" ")+bad.join(", ")+".");return;}
+    err.style.display="none"; ta.style.borderColor="";
+  });
+})();
+</script>)HTML";
+
+// Minimal escaping for values injected into HTML attributes (e.g. a saved SSID).
+static String htmlEscape(const String& s) {
+  String o;
+  o.reserve(s.length() + 8);
+  for (unsigned int i = 0; i < s.length(); i++) {
+    char c = s[i];
+    switch (c) {
+      case '&': o += F("&amp;");  break;
+      case '<': o += F("&lt;");   break;
+      case '>': o += F("&gt;");   break;
+      case '"': o += F("&quot;"); break;
+      default:  o += c;
+    }
+  }
+  return o;
+}
+
 static void handlePortalRoot() {
-  portalServer.send_P(200, "text/html", PORTAL_HTML);
+  bool haveWifi = cfg.ssid.length() > 0;
+
+  String html;
+  html.reserve(2900);
+  html += FPSTR(PORTAL_HEAD);
+  html += F("<p class=\"sub\">Enter your Wi-Fi and the Solana wallet(s) to track.</p>"
+            "<form action=\"/save\" method=\"POST\">"
+            "<label>WiFi Network (SSID)</label>"
+            "<input name=\"ssid\" required autocomplete=\"off\" value=\"");
+  html += htmlEscape(cfg.ssid);            // pre-fill saved SSID (blank on first boot)
+  html += F("\">"
+            "<label>WiFi Password</label>"
+            "<input name=\"password\" type=\"password\" autocomplete=\"off\">");
+  if (haveWifi) html += F("<small>Leave blank to keep the saved password.</small>");
+  html += F("<label>Solana Wallet Address(es)</label>"
+            "<textarea name=\"wallets\" required autocomplete=\"off\" rows=\"4\" placeholder=\"One address per line\"></textarea>"
+            "<small>One wallet per line &mdash; up to 20. Stats &amp; portfolio are summed across all of them.</small>"
+            "<small id=\"werr\" style=\"display:none;color:#ff7a7a\"></small>"
+            "<button type=\"submit\">Save &amp; Connect</button>"
+            "</form>");
+  // Only offer the Wi-Fi wipe when there's something saved to wipe.
+  if (haveWifi) {
+    html += F("<form action=\"/clearwifi\" method=\"POST\">"
+              "<button type=\"submit\" class=\"danger\">Clear saved Wi-Fi</button>"
+              "</form>");
+  }
+  html += FPSTR(PORTAL_SCRIPT);            // client-side address validation
+  html += F("</body></html>");
+
+  portalServer.send(200, "text/html", html);
+}
+
+// Authoritative Solana address check: base58-decode and confirm it's exactly a
+// 32-byte public key. Catches wrong charset, truncation, and length-correct-but-
+// bogus strings — i.e. anything that would later 404 the stats API.
+static bool isValidSolanaAddress(const String& s) {
+  int len = s.length();
+  if (len < 32 || len > 44) return false;
+  static const char B58[] = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+  uint8_t bytes[44];
+  int blen = 0;
+  for (int i = 0; i < len; i++) {
+    char c = s[i];
+    if (c == 0) return false;
+    const char* p = strchr(B58, c);
+    if (p == nullptr) return false;          // not a base58 character
+    int carry = (int)(p - B58);
+    for (int j = 0; j < blen; j++) {
+      carry += (int)bytes[j] * 58;
+      bytes[j] = (uint8_t)(carry & 0xFF);
+      carry >>= 8;
+    }
+    while (carry > 0) {
+      if (blen >= (int)sizeof(bytes)) return false;   // decodes to >44 bytes -> bogus
+      bytes[blen++] = (uint8_t)(carry & 0xFF);
+      carry >>= 8;
+    }
+  }
+  int zeros = 0;                              // leading '1's are leading zero bytes
+  for (int i = 0; i < len && s[i] == '1'; i++) zeros++;
+  return (zeros + blen) == 32;                // a Solana pubkey is exactly 32 bytes
 }
 
 static void handlePortalSave() {
-  String ssid   = portalServer.arg("ssid");
-  String pw     = portalServer.arg("password");
-  String wallet = portalServer.arg("wallet");
+  String ssid    = portalServer.arg("ssid");
+  String pw      = portalServer.arg("password");   // NB: not trimmed — passwords may have spaces
+  String wallets = portalServer.arg("wallets");
   ssid.trim();
-  wallet.trim();
-  if (ssid.length() == 0 || wallet.length() == 0) {
-    portalServer.send(400, "text/plain", "SSID and wallet are required");
+
+  // Split the textarea blob into lines, validate each, and report problems by
+  // line number rather than silently dropping a bad address.
+  String cleaned;
+  String badLines;     // comma-joined 1-based line numbers that failed validation
+  int kept = 0;
+  int lineNo = 0;
+  int start = 0;
+  bool tooMany = false;
+  while (start <= (int)wallets.length()) {
+    int nl = wallets.indexOf('\n', start);
+    if (nl < 0) nl = wallets.length();
+    String line = wallets.substring(start, nl);   // trim() also strips CRLF '\r'
+    line.trim();
+    start = nl + 1;
+    lineNo++;
+    if (line.length() == 0) continue;             // blank lines are fine, just skip
+    if (!isValidSolanaAddress(line)) {
+      if (badLines.length()) badLines += ", ";
+      badLines += lineNo;
+      continue;
+    }
+    if (kept >= MAX_WALLETS) { tooMany = true; break; }
+    if (kept > 0) cleaned += '\n';
+    cleaned += line;
+    kept++;
+  }
+
+  if (ssid.length() == 0) {
+    portalServer.send(400, "text/plain", "Wi-Fi SSID is required.");
     return;
   }
-  saveConfig(ssid, pw, wallet);
+  if (badLines.length()) {
+    portalServer.send(400, "text/plain",
+                      "Not a valid Solana address on line(s): " + badLines +
+                      ". Fix or remove them and try again.");
+    return;
+  }
+  if (tooMany) {
+    portalServer.send(400, "text/plain", "Too many wallets (max " + String(MAX_WALLETS) + ").");
+    return;
+  }
+  if (kept == 0) {
+    portalServer.send(400, "text/plain", "Enter at least one Solana wallet address.");
+    return;
+  }
+
+  // Blank password field keeps the previously saved one (so re-entering setup to
+  // change wallets doesn't force you to retype Wi-Fi). Use the "Clear saved Wi-Fi"
+  // button to start over.
+  if (pw.length() == 0) pw = cfg.password;
+
+  saveConfig(ssid, pw, cleaned);
   portalServer.send_P(200, "text/html", SAVED_HTML);
   delay(1500);
   ESP.restart();
+}
+
+// Full Wi-Fi wipe from the setup page, then re-render the (now blank) form.
+static void handlePortalClearWifi() {
+  clearConfig();
+  cfg.ssid = "";
+  cfg.password = "";
+  cfg.wallet = "";
+  walletCount = 0;
+  portalServer.sendHeader("Location", "/");
+  portalServer.send(303, "text/plain", "");
 }
 
 void runProvisioningPortal() {
@@ -1400,8 +1847,9 @@ void runProvisioningPortal() {
   // DNS catch-all so phones surface the captive-portal banner.
   portalDns.start(53, "*", ip);
 
-  portalServer.on("/",     HTTP_GET,  handlePortalRoot);
-  portalServer.on("/save", HTTP_POST, handlePortalSave);
+  portalServer.on("/",          HTTP_GET,  handlePortalRoot);
+  portalServer.on("/save",      HTTP_POST, handlePortalSave);
+  portalServer.on("/clearwifi", HTTP_POST, handlePortalClearWifi);
   portalServer.onNotFound(handlePortalRoot);
   portalServer.begin();
 
@@ -1478,7 +1926,7 @@ void drawResetCountdown(int secs) {
 
   tft.setTextDatum(TC_DATUM);
   tft.setTextColor(COL_RED, COL_PANEL);
-  tft.drawString("FACTORY RESET", cx + cw / 2, cy + 8, 2);
+  tft.drawString("RESET (keeps Wi-Fi)", cx + cw / 2, cy + 8, 2);
 
   char buf[8];
   snprintf(buf, sizeof(buf), "%d", secs);
